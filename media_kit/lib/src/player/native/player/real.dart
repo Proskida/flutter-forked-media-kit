@@ -371,7 +371,7 @@ class NativePlayer extends PlatformPlayer {
       isPlayingStateChangeAllowed = true;
 
       // This condition is specifically for the case when the internal playlist is ended (with [PlaylistLoopMode.none]), and we want to play the playlist again if play/pause is pressed.
-      if (state.completed) {
+      if (state.completed && !isAdvancingToNextEntry) {
         await seek(Duration.zero, synchronized: false);
         await _setPropertyInt64('playlist-pos', 0);
       }
@@ -439,7 +439,7 @@ class NativePlayer extends PlatformPlayer {
       isBufferingStateChangeAllowed = false;
 
       // This condition is specifically for the case when the internal playlist is ended (with [PlaylistLoopMode.none]), and we want to play the playlist again if play/pause is pressed.
-      if (state.completed) {
+      if (state.completed && !isAdvancingToNextEntry) {
         await seek(Duration.zero, synchronized: false);
         await _setPropertyInt64('playlist-pos', 0);
       }
@@ -1466,6 +1466,7 @@ class NativePlayer extends PlatformPlayer {
     );
 
     if (event.ref.event_id == generated.mpv_event_id.MPV_EVENT_START_FILE) {
+      isAdvancingToNextEntry = false;
       if (isPlayingStateChangeAllowed) {
         state = state.copyWith(
           playing: true,
@@ -1944,6 +1945,9 @@ class NativePlayer extends PlatformPlayer {
           prop.ref.format == generated.mpv_format.MPV_FORMAT_FLAG) {
         final value = prop.ref.data.cast<Bool>().value;
         if (value) {
+          isAdvancingToNextEntry =
+              state.playlist.index < state.playlist.medias.length - 1 ||
+                  state.playlistMode == PlaylistMode.loop;
           if (isPlayingStateChangeAllowed) {
             state = state.copyWith(
               playing: false,
@@ -2683,6 +2687,11 @@ class NativePlayer extends PlatformPlayer {
   ///
   /// This is used to prevent [state.buffering] being set to `true` when [pause] or [playOrPause] is called.
   bool isBufferingStateChangeAllowed = true;
+
+  /// Whether mpv reached the end of an entry that another entry follows, and has not started the next one yet.
+  ///
+  /// mpv moves on by itself, and meanwhile unloads the ended entry: a `seek` sent then makes mpv abort on `assert(mpctx->stop_play)` in `play_current_file`. [state.completed] is `true` in that window, so [play] & [playOrPause] must not take their replay-from-the-start path.
+  bool isAdvancingToNextEntry = false;
 
   /// A flag to prevent changes to the [state.playlist] due to `playlist-shuffle` or `playlist-unshuffle` in [setShuffle].
   ///
