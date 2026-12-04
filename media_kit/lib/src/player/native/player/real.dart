@@ -253,6 +253,10 @@ class NativePlayer extends PlatformPlayer {
       isShuffleEnabled = false;
       isPlayingStateChangeAllowed = false;
       isBufferingStateChangeAllowed = false;
+      isAdvancingToNextEntry = false;
+      jumpStartIndex = null;
+      jumpStart = null;
+      _endEntrySwitch();
 
       final commands = [
         ['stop'],
@@ -375,6 +379,9 @@ class NativePlayer extends PlatformPlayer {
         await seek(Duration.zero, synchronized: false);
         await _setPropertyInt64('playlist-pos', 0);
       }
+      if (isAdvancingToNextEntry) {
+        _beginEntrySwitch();
+      }
       await _setPropertyFlag('pause', false);
     }
 
@@ -442,6 +449,9 @@ class NativePlayer extends PlatformPlayer {
       if (state.completed && !isAdvancingToNextEntry) {
         await seek(Duration.zero, synchronized: false);
         await _setPropertyInt64('playlist-pos', 0);
+      }
+      if (isAdvancingToNextEntry && _isPaused()) {
+        _beginEntrySwitch();
       }
       await _command(['cycle', 'pause']);
     }
@@ -599,6 +609,7 @@ class NativePlayer extends PlatformPlayer {
       }
 
       await play(synchronized: false);
+      _beginEntrySwitch();
       await _command(['playlist-next']);
     }
 
@@ -629,6 +640,7 @@ class NativePlayer extends PlatformPlayer {
       }
 
       await play(synchronized: false);
+      _beginEntrySwitch();
       await _command(['playlist-prev']);
     }
 
@@ -640,23 +652,54 @@ class NativePlayer extends PlatformPlayer {
   }
 
   /// Jumps to specified [Media]'s index in the [Player]'s playlist.
+  ///
+  /// With [position], the entry starts there instead of at its [Media.start]. With [play] as `false`, the entry opens paused.
   @override
-  Future<void> jump(int index, {bool synchronized = true}) {
-    Future<void> function() async {
+  Future<void> jump(
+    int index, {
+    Duration? position,
+    bool play = true,
+    bool synchronized = true,
+  }) async {
+    // Whether mpv is already on the entry, or moving to it: it does not reload it, so the position is a seek.
+    Future<bool> function() async {
       if (disposed) {
         throw AssertionError('[Player] has been disposed');
       }
       await waitForPlayerInitialization;
       await waitForVideoControllerInitializationIfAttached;
 
-      await play(synchronized: false);
-      await _setPropertyInt64('playlist-pos', index);
+      if (play) {
+        await this.play(synchronized: false);
+      } else {
+        await pause(synchronized: false);
+        // The entry that opens has not ended, whatever the one before it did.
+        state = state.copyWith(completed: false);
+        if (!completedController.isClosed) {
+          completedController.add(false);
+        }
+      }
+
+      final isOnEntry = index == _playlistPos();
+      // An entry mpv is not loading would keep the position for a later load.
+      final isLoading = !isOnEntry || entrySwitch != null;
+      jumpStartIndex = position != null && isLoading ? index : null;
+      jumpStart = position != null && isLoading ? position : null;
+      if (!isOnEntry) {
+        _beginEntrySwitch(entryId: _entryIdAt(index));
+      }
+      if (!isOnEntry || position == null) {
+        await _setPropertyInt64('playlist-pos', index);
+      }
+      return isOnEntry && position != null;
     }
 
     if (synchronized) {
-      return lock.synchronized(function);
-    } else {
-      return function();
+      if (await lock.synchronized(function)) {
+        await seek(position!);
+      }
+    } else if (await function()) {
+      await seek(position!, synchronized: false);
     }
   }
 
@@ -700,8 +743,10 @@ class NativePlayer extends PlatformPlayer {
   }
 
   /// Seeks the currently playing [Media] in the [Player] by specified [Duration].
+  ///
+  /// While mpv moves to another entry, the seek waits until that entry is loaded & applies to it.
   @override
-  Future<void> seek(Duration duration, {bool synchronized = true}) {
+  Future<void> seek(Duration duration, {bool synchronized = true}) async {
     Future<void> function() async {
       if (disposed) {
         throw AssertionError('[Player] has been disposed');
@@ -715,6 +760,8 @@ class NativePlayer extends PlatformPlayer {
         (duration.inMilliseconds / 1000).toStringAsFixed(4),
         'absolute'
       ]);
+      // The entry is no longer at its end, before mpv gets to report it.
+      isAdvancingToNextEntry = false;
 
       // It is self explanatory that PlayerState.completed & PlayerStream.completed must enter the false state if seek is called. Typically after EOF.
       // https://github.com/media-kit/media-kit/issues/221
@@ -725,9 +772,22 @@ class NativePlayer extends PlatformPlayer {
     }
 
     if (synchronized) {
-      return lock.synchronized(function);
+      // The wait is outside the lock, so the other commands do not wait for the entry to load. An entry switch may begin while this waits for the lock, hence the check inside it. Without a switch nothing is awaited before the lock, so a seek keeps its place among the commands issued with it.
+      var sent = false;
+      while (!sent) {
+        if (entrySwitch != null) {
+          await _whenEntrySwitched();
+        }
+        sent = await lock.synchronized(() async {
+          if (entrySwitch != null && !disposed) {
+            return false;
+          }
+          await function();
+          return true;
+        });
+      }
     } else {
-      return function();
+      await function();
     }
   }
 
@@ -1465,7 +1525,30 @@ class NativePlayer extends PlatformPlayer {
       'event:${event.ref.event_id} ${event.ref.data.cast<Uint8>()}',
     );
 
+    if (event.ref.event_id == generated.mpv_event_id.MPV_EVENT_FILE_LOADED) {
+      // A load which began before [jump] asked for another entry is not the one the switch waits for.
+      if (_switchEntryId == null || _switchEntryId == _startedEntryId) {
+        if (_switchEntryId != null) {
+          jumpStartIndex = null;
+          jumpStart = null;
+        }
+        _endEntrySwitch();
+      }
+    }
+    if (event.ref.event_id == generated.mpv_event_id.MPV_EVENT_END_FILE) {
+      final reason =
+          event.ref.data.cast<generated.mpv_event_end_file>().ref.reason;
+      if (reason == generated.mpv_end_file_reason.MPV_END_FILE_REASON_ERROR) {
+        jumpStartIndex = null;
+        jumpStart = null;
+        _endEntrySwitch();
+      }
+    }
     if (event.ref.event_id == generated.mpv_event_id.MPV_EVENT_START_FILE) {
+      _startedEntryId = event.ref.data
+          .cast<generated.mpv_event_start_file>()
+          .ref
+          .playlist_entry_id;
       isAdvancingToNextEntry = false;
       if (isPlayingStateChangeAllowed) {
         state = state.copyWith(
@@ -1508,6 +1591,9 @@ class NativePlayer extends PlatformPlayer {
       if (prop.ref.name.cast<Utf8>().toDartString() == 'pause' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_FLAG) {
         final playing = prop.ref.data.cast<Int8>().value == 0;
+        if (playing && isAdvancingToNextEntry) {
+          _beginEntrySwitch();
+        }
         if (isPlayingStateChangeAllowed) {
           state = state.copyWith(playing: playing);
           if (!playingController.isClosed) {
@@ -1944,10 +2030,21 @@ class NativePlayer extends PlatformPlayer {
       if (prop.ref.name.cast<Utf8>().toDartString() == 'eof-reached' &&
           prop.ref.format == generated.mpv_format.MPV_FORMAT_FLAG) {
         final value = prop.ref.data.cast<Bool>().value;
+        if (!value) {
+          isAdvancingToNextEntry = false;
+          // mpv is playing an entry again: whatever switch was expected is over, or never came.
+          if (_switchEntryId == null) {
+            _endEntrySwitch();
+          }
+        }
         if (value) {
           isAdvancingToNextEntry =
               state.playlist.index < state.playlist.medias.length - 1 ||
                   state.playlistMode == PlaylistMode.loop;
+          // Paused, mpv holds the entry's last frame; it moves on once unpaused.
+          if (isAdvancingToNextEntry && !_isPaused()) {
+            _beginEntrySwitch();
+          }
           if (isPlayingStateChangeAllowed) {
             state = state.copyWith(
               playing: false,
@@ -2180,6 +2277,19 @@ class NativePlayer extends PlatformPlayer {
             calloc.free(value.ref.u.list.ref.values);
             calloc.free(value.ref.u.list);
             calloc.free(value);
+          } else {
+            // The previous entry's headers must not reach this one.
+            final property = 'http-header-fields'.toNativeUtf8();
+            final value = calloc<generated.mpv_node>();
+            value.ref.format = generated.mpv_format.MPV_FORMAT_NONE;
+            mpv.mpv_set_property(
+              ctx,
+              property.cast(),
+              generated.mpv_format.MPV_FORMAT_NODE,
+              value.cast(),
+            );
+            calloc.free(property);
+            calloc.free(value);
           }
           mpv.mpv_free(uri.cast());
           calloc.free(name);
@@ -2189,50 +2299,21 @@ class NativePlayer extends PlatformPlayer {
         }
         // Handle start & end position specified in the [Media].
         try {
-          final name = 'playlist-pos'.toNativeUtf8();
-          final value = calloc<Int64>();
-          value.value = -1;
-
-          mpv.mpv_get_property(
-            ctx,
-            name.cast(),
-            generated.mpv_format.MPV_FORMAT_INT64,
-            value.cast(),
-          );
-
-          final index = value.value;
-
-          calloc.free(name.cast());
-          calloc.free(value.cast());
+          final index = _playlistPos();
 
           if (index >= 0) {
-            final start = current[index].start;
+            final start = (index == jumpStartIndex ? jumpStart : null) ??
+                current[index].start;
             final end = current[index].end;
 
-            if (start != null) {
+            // An entry without a start or an end must not keep the previous entry's.
+            for (final bound in {'start': start, 'end': end}.entries) {
               try {
-                final property = 'start'.toNativeUtf8();
-                final value = (start.inMilliseconds / 1000)
-                    .toStringAsFixed(3)
-                    .toNativeUtf8();
-                mpv.mpv_set_property_string(
-                  ctx,
-                  property.cast(),
-                  value.cast(),
-                );
-                calloc.free(property);
-                calloc.free(value);
-              } catch (exception, stacktrace) {
-                print(exception);
-                print(stacktrace);
-              }
-            }
-
-            if (end != null) {
-              try {
-                final property = 'end'.toNativeUtf8();
-                final value = (end.inMilliseconds / 1000)
-                    .toStringAsFixed(3)
+                final property = bound.key.toNativeUtf8();
+                final position = bound.value;
+                final value = (position == null
+                        ? 'none'
+                        : (position.inMilliseconds / 1000).toStringAsFixed(3))
                     .toNativeUtf8();
                 mpv.mpv_set_property_string(
                   ctx,
@@ -2510,13 +2591,14 @@ class NativePlayer extends PlatformPlayer {
         calloc.free(min);
       }
 
-      // Add libmpv hooks for supporting custom HTTP headers in [Media].
+      // Add libmpv hook for supporting custom HTTP headers & start/end positions in [Media].
       final load = 'on_load'.toNativeUtf8();
-      final unload = 'on_unload'.toNativeUtf8();
       mpv.mpv_hook_add(ctx, 0, load.cast(), 0);
-      mpv.mpv_hook_add(ctx, 0, unload.cast(), 0);
       calloc.free(load);
-      calloc.free(unload);
+      _canHookOnUnload = true;
+      if (onUnloadHooks.isNotEmpty) {
+        _hookOnUnload();
+      }
 
       await NativeReferenceHolder.instance.add(ctx);
     });
@@ -2693,6 +2775,75 @@ class NativePlayer extends PlatformPlayer {
   /// mpv moves on by itself, and meanwhile unloads the ended entry: a `seek` sent then makes mpv abort on `assert(mpctx->stop_play)` in `play_current_file`. [state.completed] is `true` in that window, so [play] & [playOrPause] must not take their replay-from-the-start path.
   bool isAdvancingToNextEntry = false;
 
+  /// Non-null from the moment mpv starts to move to another entry ([jump], [next], [previous], or the end of an entry that another one follows) until that entry is loaded.
+  ///
+  /// A `seek` sent in that window is lost, or, after the end of an entry, makes mpv abort on `assert(mpctx->stop_play)` in `play_current_file`. [seek] waits for it.
+  Completer<void>? entrySwitch;
+
+  /// The index of the entry [jump] moves to with a position. Kept until that entry has loaded: an earlier load still pending runs its `on_load` first.
+  int? jumpStartIndex;
+
+  /// The position the entry at [jumpStartIndex] starts at, instead of its [Media.start].
+  Duration? jumpStart;
+
+  /// How long [seek] waits for an entry to load before it is sent anyway.
+  static const Duration entrySwitchTimeout = Duration(seconds: 3);
+
+  /// The id of the playlist entry the switch in flight moves to, when [jump] began it. `null` when mpv picks the entry.
+  int? _switchEntryId;
+
+  /// The id of the playlist entry of the last `MPV_EVENT_START_FILE`: the entry the next `MPV_EVENT_FILE_LOADED` is about.
+  int _startedEntryId = -1;
+
+  void _beginEntrySwitch({int? entryId}) {
+    entrySwitch ??= Completer<void>();
+    if (entryId != null) {
+      _switchEntryId = entryId;
+    }
+  }
+
+  void _endEntrySwitch() {
+    final switching = entrySwitch;
+    entrySwitch = null;
+    _switchEntryId = null;
+    if (switching != null && !switching.isCompleted) {
+      switching.complete();
+    }
+  }
+
+  /// mpv's id of the playlist entry at [index]. `null` when there is none.
+  int? _entryIdAt(int index) {
+    final name = 'playlist/$index/id'.toNativeUtf8();
+    final value = calloc<Int64>();
+    value.value = -1;
+    mpv.mpv_get_property(
+      ctx,
+      name.cast(),
+      generated.mpv_format.MPV_FORMAT_INT64,
+      value.cast(),
+    );
+    final id = value.value;
+    calloc.free(name);
+    calloc.free(value);
+    return id < 0 ? null : id;
+  }
+
+  Future<void> _whenEntrySwitched() async {
+    final switching = entrySwitch;
+    if (switching != null) {
+      await switching.future.timeout(
+        entrySwitchTimeout,
+        onTimeout: () {
+          if (identical(entrySwitch, switching)) {
+            jumpStartIndex = null;
+            jumpStart = null;
+            _endEntrySwitch();
+          }
+        },
+      );
+    }
+  }
+
   /// A flag to prevent changes to the [state.playlist] due to `playlist-shuffle` or `playlist-unshuffle` in [setShuffle].
   ///
   /// This is used to prevent a duplicate update by the `playlist-playing-pos` event.
@@ -2709,7 +2860,54 @@ class NativePlayer extends PlatformPlayer {
   final List<Future<void> Function()> onLoadHooks = [];
 
   /// The methods which must execute synchronously before playback of a source can end.
-  final List<Future<void> Function()> onUnloadHooks = [];
+  ///
+  /// mpv waits in its `on_unload` hook only once a method is added here. While it waits it still runs commands, & a `seek` sent after an entry ended by itself then makes it abort on `assert(mpctx->stop_play)` in `play_current_file`.
+  late final List<Future<void> Function()> onUnloadHooks =
+      _HookList(_hookOnUnload);
+
+  bool _canHookOnUnload = false;
+  bool _isOnUnloadHooked = false;
+
+  void _hookOnUnload() {
+    if (_canHookOnUnload && !_isOnUnloadHooked) {
+      final unload = 'on_unload'.toNativeUtf8();
+      mpv.mpv_hook_add(ctx, 0, unload.cast(), 0);
+      calloc.free(unload);
+      _isOnUnloadHooked = true;
+    }
+  }
+
+  /// mpv's own `playlist-pos`, which [state] follows with a delay. `-1` when there is none.
+  int _playlistPos() {
+    final name = 'playlist-pos'.toNativeUtf8();
+    final value = calloc<Int64>();
+    value.value = -1;
+    mpv.mpv_get_property(
+      ctx,
+      name.cast(),
+      generated.mpv_format.MPV_FORMAT_INT64,
+      value.cast(),
+    );
+    final index = value.value;
+    calloc.free(name);
+    calloc.free(value);
+    return index;
+  }
+
+  bool _isPaused() {
+    final name = 'pause'.toNativeUtf8();
+    final value = calloc<Int32>();
+    mpv.mpv_get_property(
+      ctx,
+      name.cast(),
+      generated.mpv_format.MPV_FORMAT_FLAG,
+      value.cast(),
+    );
+    final paused = value.value != 0;
+    calloc.free(name);
+    calloc.free(value);
+    return paused;
+  }
 
   /// Synchronization & mutual exclusion between methods of this class.
   static final Lock lock = Lock();
@@ -2933,3 +3131,43 @@ _GetPlaylistResult _getPlaylist(_GetPlaylistData data) {
 }
 
 // --------------------------------------------------
+
+/// A list of hooks which tells its owner when one is added.
+class _HookList extends ListBase<Future<void> Function()> {
+  _HookList(this.onAdded);
+
+  final void Function() onAdded;
+  final List<Future<void> Function()> _hooks = [];
+
+  @override
+  int get length => _hooks.length;
+
+  @override
+  set length(int value) => _hooks.length = value;
+
+  @override
+  Future<void> Function() operator [](int index) => _hooks[index];
+
+  @override
+  void operator []=(int index, Future<void> Function() value) {
+    _hooks[index] = value;
+  }
+
+  @override
+  void add(Future<void> Function() element) {
+    _hooks.add(element);
+    onAdded();
+  }
+
+  @override
+  void addAll(Iterable<Future<void> Function()> iterable) {
+    _hooks.addAll(iterable);
+    onAdded();
+  }
+
+  @override
+  void insert(int index, Future<void> Function() element) {
+    _hooks.insert(index, element);
+    onAdded();
+  }
+}

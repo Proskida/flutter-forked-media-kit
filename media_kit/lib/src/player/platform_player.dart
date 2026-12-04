@@ -215,7 +215,7 @@ abstract class PlatformPlayer {
     );
   }
 
-  Future<void> jump(int index) {
+  Future<void> jump(int index, {Duration? position, bool play = true}) {
     throw UnimplementedError(
       '[PlatformPlayer.jump] is not implemented',
     );

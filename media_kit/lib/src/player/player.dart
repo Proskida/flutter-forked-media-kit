@@ -209,8 +209,10 @@ class Player {
   }
 
   /// Jumps to specified [Media]'s index in the [Player]'s playlist.
-  Future<void> jump(int index) async {
-    return platform?.jump(index);
+  ///
+  /// With [position], the entry starts there instead of at its [Media.start]. With [play] as `false`, the entry opens paused.
+  Future<void> jump(int index, {Duration? position, bool play = true}) async {
+    return platform?.jump(index, position: position, play: play);
   }
 
   /// Moves the playlist [Media] at [from], so that it takes the place of the [Media] [to].

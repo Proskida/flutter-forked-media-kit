@@ -922,6 +922,8 @@ class WebPlayer extends PlatformPlayer {
   @override
   Future<void> jump(
     int index, {
+    Duration? position,
+    bool play = true,
     bool synchronized = true,
   }) async {
     Future<void> function() async {
@@ -943,11 +945,16 @@ class WebPlayer extends PlatformPlayer {
         trackController.add(Track());
       }
       _loadSource(state.playlist.medias[state.playlist.index]);
-      await play(synchronized: false);
+      if (position != null) {
+        await seek(position, synchronized: false);
+      }
+      if (play) {
+        await this.play(synchronized: false);
+      }
 
-      state = state.copyWith(playing: true);
+      state = state.copyWith(playing: play);
       if (!playingController.isClosed) {
-        playingController.add(true);
+        playingController.add(play);
       }
 
       if (!playlistController.isClosed) {
