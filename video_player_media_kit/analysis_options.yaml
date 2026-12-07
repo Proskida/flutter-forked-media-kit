@@ -5,6 +5,9 @@ analyzer:
     unintended_html_in_doc_comment: ignore
   exclude:
     - build/**
-
-# Additional information about this file can be found at
-# https://dart.dev/guides/language/analysis-options
+    - android/**
+    - ios/**
+    - web/**
+    - windows/**
+    - macos/**
+    - linux/**
