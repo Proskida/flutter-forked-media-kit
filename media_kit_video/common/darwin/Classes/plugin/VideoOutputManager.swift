@@ -4,6 +4,10 @@
   import FlutterMacOS
 #endif
 
+#if SWIFT_PACKAGE
+  import Mpv
+#endif
+
 public class VideoOutputManager: NSObject {
   private let registry: FlutterTextureRegistry
   private var videoOutputs = [Int64: VideoOutput]()
