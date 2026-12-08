@@ -27,10 +27,9 @@ VideoOutput::VideoOutput(int64_t handle,
       configuration_(configuration),
       registrar_(registrar),
       thread_pool_ref_(thread_pool_ref) {
-  // The constructor must be invoked through the thread pool, because
-  // |ANGLESurfaceManager| & libmpv render context creation can conflict with
-  // the existing |Render| or |Resize| calls from another |VideoOutput|
-  // instances (which will result in access violation).
+  // The constructor must be invoked through the shared thread pool, so that
+  // |ANGLESurfaceManager| & libmpv render context creation never overlaps
+  // another |VideoOutput|'s creation or disposal.
   auto future = thread_pool_ref_->Post([&]() {
     mpv_set_option_string(handle_, "video-sync", "audio");
     mpv_set_option_string(handle_, "video-timing-offset", "0");
@@ -44,7 +43,6 @@ VideoOutput::VideoOutput(int64_t handle,
         surface_manager_ = std::make_unique<ANGLESurfaceManager>(
             static_cast<int32_t>(width_.value_or(1)),
             static_cast<int32_t>(height_.value_or(1)));
-        surface_manager_->MakeCurrent(true);
         Resize(width_.value_or(1), height_.value_or(1));
         mpv_opengl_init_params gl_init_params{
             [](auto, auto name) {
@@ -58,7 +56,14 @@ VideoOutput::VideoOutput(int64_t handle,
             {MPV_RENDER_PARAM_INVALID, nullptr},
         };
         // Create render context.
-        if (mpv_render_context_create(&render_context_, handle_, params) == 0) {
+        auto created = false;
+        surface_manager_->WithContext([&]() {
+          created = mpv_render_context_create(&render_context_, handle_,
+                                              params) == 0;
+        });
+        // Set outside |WithContext|: the first render may start on
+        // |render_thread_| right away & needs the EGL context free.
+        if (created) {
           mpv_render_context_set_update_callback(
               render_context_,
               [](void* context) {
@@ -108,51 +113,67 @@ VideoOutput::VideoOutput(int64_t handle,
 }
 
 VideoOutput::~VideoOutput() {
-  destroyed_ = true;
+  {
+    std::lock_guard<std::mutex> lock(render_post_mutex_);
+    destroyed_ = true;
+  }
+  // Waits for the queued render (which now returns early) & joins the thread,
+  // so nothing below races a |Render| or |CheckAndResize|.
+  render_thread_.reset();
+
   auto promise = std::promise<void>();
+  // Runs on the shared thread pool, so freeing the libmpv render context &
+  // |ANGLESurfaceManager| does not overlap another |VideoOutput|'s creation or
+  // disposal.
+  auto release = [&, texture_id = texture_id_]() {
+    thread_pool_ref_->Post([&, id = texture_id]() {
+      std::cout << "media_kit: VideoOutput: Free Texture: " << id << std::endl;
+      std::cout << "VideoOutput::~VideoOutput: "
+                << reinterpret_cast<int64_t>(handle_) << std::endl;
+      if (render_context_ != nullptr) {
+        if (surface_manager_ != nullptr) {
+          surface_manager_->WithContext(
+              [&]() { mpv_render_context_free(render_context_); });
+        } else {
+          mpv_render_context_free(render_context_);
+        }
+        render_context_ = nullptr;
+      }
+      std::lock_guard<std::mutex> lock(textures_mutex_);
+      texture_variants_.clear();
+      // H/W
+      textures_.clear();
+      // S/W
+      pixel_buffer_textures_.clear();
+      surface_manager_.reset(nullptr);
+      promise.set_value();
+    });
+  };
   if (texture_id_) {
-    registrar_->texture_registrar()->UnregisterTexture(
-        texture_id_, [&, texture_id = texture_id_]() {
-          // Add one more task into the thread pool queue & exit the destructor
-          // only when it gets executed. This will ensure that all the tasks
-          // posted to the thread pool i.e. render or resize before this are
-          // executed (and won't reference the dead object anymore), most
-          // notably |CheckAndResize| & |Render|.
-          auto future = thread_pool_ref_->Post([&, id = texture_id]() {
-            std::cout << "media_kit: VideoOutput: Free Texture: " << id
-                      << std::endl;
-            std::cout << "VideoOutput::~VideoOutput: "
-                      << reinterpret_cast<int64_t>(handle_) << std::endl;
-            std::lock_guard<std::mutex> lock(textures_mutex_);
-            texture_variants_.clear();
-            // H/W
-            textures_.clear();
-            // S/W
-            pixel_buffer_textures_.clear();
-            // Free (call destructor) |ANGLESurfaceManager| through the thread
-            // pool. This will ensure synchronized EGL or ANGLE usage & won't
-            // conflict with |Render| or |CheckAndResize| of other
-            // |VideoOutput|s.
-            surface_manager_.reset(nullptr);
-            promise.set_value();
-          });
-        });
+    // Free only once Flutter has let go of the texture, so its raster thread
+    // no longer calls |Read|.
+    registrar_->texture_registrar()->UnregisterTexture(texture_id_, release);
+  } else {
+    release();
   }
 
   promise.get_future().wait();
   texture_id_ = 0;
-
-  thread_pool_ref_->Post([render_context = render_context_]() {
-    mpv_render_context_free(render_context);
-  });
 }
 
 void VideoOutput::NotifyRender() {
-  if (destroyed_) {
+  std::lock_guard<std::mutex> lock(render_post_mutex_);
+  if (destroyed_ || render_pending_.exchange(true)) {
     return;
   }
-  thread_pool_ref_->Post(std::bind(&VideoOutput::CheckAndResize, this));
-  thread_pool_ref_->Post(std::bind(&VideoOutput::Render, this));
+  render_thread_->Post([this]() {
+    render_pending_ = false;
+    if (destroyed_) {
+      return;
+    }
+    CheckAndResize();
+    Render();
+  });
 }
 
 void VideoOutput::Render() {
@@ -206,7 +227,7 @@ void VideoOutput::SetTextureUpdateCallback(
 
 void VideoOutput::SetSize(std::optional<int64_t> width,
                           std::optional<int64_t> height) {
-  thread_pool_ref_->Post([&, width, height]() {
+  render_thread_->Post([&, width, height]() {
     if (width.has_value()) {
       // H/W
       if (surface_manager_ != nullptr) {

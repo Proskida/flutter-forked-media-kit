@@ -25,12 +25,21 @@
 
 #include <cstdint>
 #include <functional>
+#include <mutex>
+#include <vector>
 
 // |ANGLESurfaceManager| provides an abstraction around ANGLE to easily draw
 // OpenGL ES 2.0 content & read as D3D 11 texture using shared |HANDLE|.
-// * |Draw|: Takes callback where OpenGL ES 2.0 calls can be made for rendering.
-// * |Read|: Copies the drawn content to D3D 11 texture & makes it available to
-//           the shared |handle| for access.
+// * |Draw|: Renders into a free back buffer, without blocking |Read|, then
+//           publishes it as the newest frame.
+// * |Read|: Copies the newest frame to the D3D 11 texture behind |handle|.
+//
+// Each instance draws on an EGL display backed by a D3D 11 device of its own
+// (taken from a pool of such displays), so instances can draw on different
+// threads at once; a second D3D 11 device does |Read|'s copy. When no such
+// display can be created, the instance falls back to ANGLE's default display,
+// shared by all such instances, & serializes its EGL & GL work on
+// |shared_display_mutex_|.
 
 // A large part of implementation is inspired from Flutter.
 // https://github.com/flutter/engine/blob/master/shell/platform/windows/angle_surface_manager.h
@@ -51,10 +60,33 @@ class ANGLESurfaceManager {
 
   void Read();
 
-  void MakeCurrent(bool value);
+  // Runs |callback| with the EGL context current, e.g. to create or free the
+  // libmpv render context.
+  void WithContext(std::function<void()> callback);
 
  private:
-  void SwapBuffers();
+  static constexpr int32_t kBufferCount = 3;
+  static_assert(kBufferCount >= 3,
+                "|AcquireBuffer| needs a buffer besides |latest_| & "
+                "|last_read_|.");
+
+  struct DeviceDisplay {
+    ID3D11Device* d3d_11_device;
+    EGLDeviceEXT egl_device;
+    EGLDisplay display;
+  };
+
+  struct BackBuffer {
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    HANDLE handle = nullptr;
+    EGLSurface surface = EGL_NO_SURFACE;
+  };
+
+  std::unique_lock<std::mutex> LockSharedDisplay();
+
+  int32_t AcquireBuffer();
+
+  void Publish(int32_t index);
 
   void Create();
 
@@ -62,26 +94,47 @@ class ANGLESurfaceManager {
 
   bool CreateD3DTexture();
 
+  bool CreateSharedTexture(const D3D11_TEXTURE2D_DESC& desc,
+                           Microsoft::WRL::ComPtr<ID3D11Texture2D>& texture,
+                           HANDLE* handle);
+
   bool CreateEGLDisplay();
+
+  bool CreateDeviceDisplay();
+
+  bool CreateDefaultDisplay();
+
+  void PoolDeviceDisplay();
+
+  void ReleaseDeviceDisplay();
 
   bool CreateAndBindEGLSurface();
 
   int32_t width_ = 1;
   int32_t height_ = 1;
-  HANDLE internal_handle_ = nullptr;
   HANDLE handle_ = nullptr;
 
-  // Sync |Draw| & |Read| calls.
-  HANDLE mutex_ = nullptr;
-  // D3D 11
+  // Guards |buffers_| contents, |latest_| & |last_read_| between |Draw| (render
+  // thread), |Read| (Flutter's raster thread) & |Create| (resize).
+  std::mutex buffers_mutex_;
+  BackBuffer buffers_[kBufferCount];
+  // Newest fully drawn buffer, or -1.
+  int32_t latest_ = -1;
+  // Buffer last copied by |Read|; its copy may still be in flight on the GPU,
+  // so |Draw| does not reuse it until another buffer has been read.
+  int32_t last_read_ = -1;
+
+  // D3D 11 device of |Read|'s copy & of the shared textures.
   ID3D11Device* d3d_11_device_ = nullptr;
   ID3D11DeviceContext* d3d_11_device_context_ = nullptr;
-  Microsoft::WRL::ComPtr<ID3D11Texture2D> internal_d3d_11_texture_2D_;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> d3d_11_texture_2D_;
+  // D3D 11 device behind this instance's own EGL display, if any.
+  ID3D11Device* angle_d3d_11_device_ = nullptr;
+  EGLDeviceEXT egl_device_ = EGL_NO_DEVICE_EXT;
+  bool owns_display_ = false;
   // ANGLE
-  EGLSurface surface_ = EGL_NO_SURFACE;
   EGLDisplay display_ = EGL_NO_DISPLAY;
-  EGLContext context_ = nullptr;
+  EGLContext context_ = EGL_NO_CONTEXT;
   EGLConfig config_ = nullptr;
 
   static constexpr EGLint kEGLConfigurationAttributes[] = {
@@ -127,8 +180,11 @@ class ANGLESurfaceManager {
       EGL_NONE,
   };
 
-  // Number of active instances of ANGLESurfaceManager.
-  static int32_t instance_count_;
+  static std::mutex shared_display_mutex_;
+  // All guarded by |shared_display_mutex_|.
+  static int32_t shared_display_users_;
+  static std::vector<DeviceDisplay> idle_device_displays_;
+  static bool device_displays_failed_;
 };
 
 #endif  // ANGLE_SURFACE_MANAGER_H_

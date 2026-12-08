@@ -15,6 +15,7 @@
 #include <render.h>
 #include <render_gl.h>
 
+#include <atomic>
 #include <future>
 #include <memory>
 
@@ -97,11 +98,20 @@ class VideoOutput {
   mpv_render_context* render_context_ = nullptr;
   int64_t texture_id_ = 0;
   flutter::PluginRegistrarWindows* registrar_ = nullptr;
+  // Shared by all outputs: creation & disposal, which must not overlap.
   ThreadPool* thread_pool_ref_ = nullptr;
+  // This output's own render thread: |CheckAndResize|, |Render| & |SetSize|.
+  std::unique_ptr<ThreadPool> render_thread_ = std::make_unique<ThreadPool>(1);
+  // Orders |NotifyRender|'s posts against the destructor stopping
+  // |render_thread_|.
+  std::mutex render_post_mutex_ = std::mutex();
+  // A render is queued and not started yet; further notifications fold into
+  // it.
+  std::atomic<bool> render_pending_ = false;
   // For preventing any asynchronous operations (primarily texture objects
   // deletion after unregister in |Resize|) access this object after
   // destruction.
-  bool destroyed_ = false;
+  std::atomic<bool> destroyed_ = false;
 
   std::mutex textures_mutex_ = std::mutex();
 
