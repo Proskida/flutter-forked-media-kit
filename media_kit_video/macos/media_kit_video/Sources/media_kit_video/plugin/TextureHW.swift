@@ -6,7 +6,7 @@ import OpenGL.GL3
   import Mpv
 #endif
 
-public class TextureHW: NSObject, FlutterTexture, ResizableTextureProtocol {
+public class TextureHW: NSObject, FlutterTexture, ResizableTextureProtocol, RenderUpdateReceiver {
   public typealias UpdateCallback = () -> Void
 
   private let handle: OpaquePointer
@@ -15,6 +15,7 @@ public class TextureHW: NSObject, FlutterTexture, ResizableTextureProtocol {
   private let context: CGLContextObj
   private let textureCache: CVOpenGLTextureCache
   private var renderContext: OpaquePointer?
+  private var updateTarget: Unmanaged<RenderUpdateTarget>?
   private var textureContexts = SwappableObjectManager<TextureGLContext>(
     objects: [],
     skipCheckArgs: true
@@ -93,16 +94,7 @@ public class TextureHW: NSObject, FlutterTexture, ResizableTextureProtocol {
       mpv_render_context_create(&renderContext, handle, &params)
     )
 
-    mpv_render_context_set_update_callback(
-      renderContext,
-      { (ctx) in
-        let that = unsafeBitCast(ctx, to: TextureHW.self)
-        DispatchQueue.main.async {
-          that.updateCallback()
-        }
-      },
-      UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-    )
+    updateTarget = RenderUpdateTarget.install(on: renderContext, for: self)
   }
 
   private func disposeMPV() {
@@ -112,8 +104,13 @@ public class TextureHW: NSObject, FlutterTexture, ResizableTextureProtocol {
       CGLSetCurrentContext(nil)
     }
 
-    mpv_render_context_set_update_callback(renderContext, nil, nil)
+    RenderUpdateTarget.uninstall(updateTarget, from: renderContext)
+    updateTarget = nil
     mpv_render_context_free(renderContext)
+  }
+
+  public func onRenderUpdate() {
+    updateCallback()
   }
 
   public func resize(_ size: CGSize) {
