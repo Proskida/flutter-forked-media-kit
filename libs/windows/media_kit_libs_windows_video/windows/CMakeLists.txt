@@ -65,18 +65,18 @@ function(check_directory_exists_and_not_empty dir result_var)
 endfunction()
 
 # Detect architecture and set appropriate libmpv archive
+# x64 comes from our fork: media-kit builds mpv 0.42 without GL, which leaves the ANGLE renderer in S/W mode.
 if(${FLUTTER_TARGET_PLATFORM} STREQUAL "windows-x64")
   set(LIBMPV_ARCH "x86_64")
-  set(LIBMPV "mpv-dev-x86_64-20241021-git-0f78584.7z")
-  set(LIBMPV_MD5 "6ecf18e85b093c3f7edb16f3ee6603f3")
+  set(LIBMPV "mpv-dev-x86_64-20261208-git-b0841e8c4d.7z")
+  set(LIBMPV_MD5 "489720886354cdffe589e132c8b58207")
+  set(LIBMPV_URL "https://github.com/Proskida/libmpv-win32-video-cmake/releases/download/20261208/${LIBMPV}")
 else()
   set(LIBMPV_ARCH "aarch64")
   set(LIBMPV "mpv-dev-aarch64-20241021-git-0f78584.7z")
   set(LIBMPV_MD5 "5b507a35db13eee6cb7eb21e8be7c83d")
+  set(LIBMPV_URL "https://github.com/media-kit/libmpv-win32-video-cmake/releases/download/20241021/${LIBMPV}")
 endif()
-
-# Download URL for the libmpv archive from the latest release
-set(LIBMPV_URL "https://github.com/media-kit/libmpv-win32-video-cmake/releases/download/20241021/${LIBMPV}")
 
 # Download location of the libmpv archive.
 set(LIBMPV_ARCHIVE "${CMAKE_BINARY_DIR}/${LIBMPV}")
