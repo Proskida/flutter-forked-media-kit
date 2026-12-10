@@ -1690,7 +1690,8 @@ class NativePlayer extends PlatformPlayer {
         // Check for [isBufferingStateChangeAllowed] because `pause` causes `core-idle` to be fired.
         final buffering = prop.ref.data.cast<Int8>().value == 1;
         if (buffering) {
-          if (isBufferingStateChangeAllowed) {
+          // `frame-step` flips `pause` by itself & the core goes idle after each frame without buffering.
+          if (isBufferingStateChangeAllowed && state.playing) {
             state = state.copyWith(buffering: true);
             if (!bufferingController.isClosed) {
               bufferingController.add(true);
