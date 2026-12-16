@@ -54,6 +54,22 @@ internal class VideoOutputManager(
         }
     }
 
+    // The engine can die before Player.dispose runs while the process lives on. mpv must not call
+    // its freed wakeup NativeCallable, and a late frame must not reach the detached engine.
+    fun detachPlayers() {
+        synchronized(lock) {
+            videoOutputs.forEach { (handle, videoOutput) ->
+                try {
+                    Mpv.detach(handle)
+                } catch (error: Throwable) {
+                    Log.e(TAG, "detachPlayers", error)
+                }
+                videoOutput.dispose()
+            }
+            videoOutputs.clear()
+        }
+    }
+
     fun setSurfaceSize(handle: Long, width: Int, height: Int) {
         synchronized(lock) {
             Log.i(

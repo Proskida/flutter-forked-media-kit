@@ -70,5 +70,6 @@ class MediaKitVideoPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         channel.setMethodCallHandler(null)
+        videoOutputManager.detachPlayers()
     }
 }

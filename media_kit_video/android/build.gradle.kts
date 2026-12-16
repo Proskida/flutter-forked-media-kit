@@ -35,6 +35,7 @@ kotlin {
 android {
     namespace = "com.alexmercerind.media_kit_video"
     compileSdk = flutter.compileSdkVersion
+    ndkVersion = flutter.ndkVersion
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -44,6 +45,12 @@ android {
     sourceSets {
         getByName("main") {
             java.srcDirs("src/main/kotlin")
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/c/CMakeLists.txt")
         }
     }
 
