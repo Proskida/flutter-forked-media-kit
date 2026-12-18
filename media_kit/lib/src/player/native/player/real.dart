@@ -146,6 +146,7 @@ class NativePlayer extends PlatformPlayer {
   Future<void> open(
     Playable playable, {
     bool play = true,
+    Duration? position,
     bool synchronized = true,
   }) {
     Future<void> function() async {
@@ -231,6 +232,13 @@ class NativePlayer extends PlatformPlayer {
         if (!playingController.isClosed) {
           playingController.add(true);
         }
+      }
+
+      // mpv refuses a seek until the entry is loaded: the entry starts at [position] by itself, & a later [seek] waits for the load.
+      if (index >= 0 && index < playlist.length) {
+        jumpStartIndex = position != null ? index : null;
+        jumpStart = position;
+        _beginEntrySwitch(entryId: _entryIdAt(index));
       }
 
       // Jump to the specified [index] (in both cases either [play] is `true` or `false`).
@@ -2854,12 +2862,12 @@ class NativePlayer extends PlatformPlayer {
   /// mpv moves on by itself, and meanwhile unloads the ended entry: a `seek` sent then makes mpv abort on `assert(mpctx->stop_play)` in `play_current_file`. [state.completed] is `true` in that window, so [play] & [playOrPause] must not take their replay-from-the-start path.
   bool isAdvancingToNextEntry = false;
 
-  /// Non-null from the moment mpv starts to move to another entry ([jump], [next], [previous], or the end of an entry that another one follows) until that entry is loaded.
+  /// Non-null from the moment mpv starts to move to another entry ([open], [jump], [next], [previous], or the end of an entry that another one follows) until that entry is loaded.
   ///
   /// A `seek` sent in that window is lost, or, after the end of an entry, makes mpv abort on `assert(mpctx->stop_play)` in `play_current_file`. [seek] waits for it.
   Completer<void>? entrySwitch;
 
-  /// The index of the entry [jump] moves to with a position. Kept until that entry has loaded: an earlier load still pending runs its `on_load` first.
+  /// The index of the entry [open] or [jump] moves to with a position. Kept until that entry has loaded: an earlier load still pending runs its `on_load` first.
   int? jumpStartIndex;
 
   /// The position the entry at [jumpStartIndex] starts at, instead of its [Media.start].
@@ -2868,7 +2876,7 @@ class NativePlayer extends PlatformPlayer {
   /// How long [seek] waits for an entry to load before it is sent anyway.
   static const Duration entrySwitchTimeout = Duration(seconds: 3);
 
-  /// The id of the playlist entry the switch in flight moves to, when [jump] began it. `null` when mpv picks the entry.
+  /// The id of the playlist entry the switch in flight moves to, when [open] or [jump] began it. `null` when mpv picks the entry.
   int? _switchEntryId;
 
   /// The id of the playlist entry of the last `MPV_EVENT_START_FILE`: the entry the next `MPV_EVENT_FILE_LOADED` is about.

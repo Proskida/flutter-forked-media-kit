@@ -161,6 +161,7 @@ abstract class PlatformPlayer {
   Future<void> open(
     Playable playable, {
     bool play = true,
+    Duration? position,
   }) {
     throw UnimplementedError(
       '[PlatformPlayer.open] is not implemented',

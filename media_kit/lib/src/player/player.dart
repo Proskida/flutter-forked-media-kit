@@ -141,6 +141,7 @@ class Player {
 
   /// Opens a [Media] or [Playlist] into the [Player].
   /// Passing [play] as `true` starts the playback immediately.
+  /// With [position], the entry that opens starts there instead of at its [Media.start]; the entry's later loads start at its [Media.start] again.
   ///
   /// ```dart
   /// await player.open(Media('asset:///assets/videos/sample.mp4'));
@@ -160,10 +161,12 @@ class Player {
   Future<void> open(
     Playable playable, {
     bool play = true,
+    Duration? position,
   }) async {
     return platform?.open(
       playable,
       play: play,
+      position: position,
     );
   }
 

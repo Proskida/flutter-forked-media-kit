@@ -360,6 +360,7 @@ class WebPlayer extends PlatformPlayer {
   Future<void> open(
     Playable playable, {
     bool play = true,
+    Duration? position,
     bool synchronized = true,
   }) async {
     Future<void> function() async {
@@ -414,6 +415,9 @@ class WebPlayer extends PlatformPlayer {
       }
 
       _loadSource(state.playlist.medias[state.playlist.index]);
+      if (position != null) {
+        await seek(position, synchronized: false);
+      }
 
       if (play) {
         element.play().toDart.catchError((error) {
